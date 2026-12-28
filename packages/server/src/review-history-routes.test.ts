@@ -66,6 +66,66 @@ it("creates round history, snapshots and explicit received/processed acknowledge
   expect(history.body.acknowledgements[0].status).toBe("processed");
 });
 
+it("returns the current text once and only lengths for stored versions with content=current", async () => {
+  const current = "# After\n\nCurrent text marker\n";
+  await request(app)
+    .post("/api/reviews")
+    .send({ documentPath: file })
+    .expect(201);
+  await request(app)
+    .put("/api/markdown-file")
+    .query({ projectPath: directory, path: "review.md" })
+    .send({ content: current })
+    .expect(200);
+  await request(app)
+    .put("/api/reviews/drafts")
+    .send({
+      documentPath: file,
+      draft: {
+        storageKey: file,
+        content: `${current}Unsaved\n`,
+        baseContent: current,
+        baseVersion: null,
+        revision: "r1",
+        tabId: "browser-a",
+        updatedAt: Date.now(),
+      },
+    })
+    .expect(200);
+  const read = (query: Record<string, string>) =>
+    request(app)
+      .get("/api/reviews/document")
+      .query({ documentPath: file, ...query })
+      .expect(200);
+
+  const full = (await read({})).body;
+  const compact = await read({ content: "current" });
+
+  expect(compact.body).toMatchObject({
+    documentPath: full.documentPath,
+    content: current,
+    version: full.version,
+    editingState: "editing",
+  });
+  for (const list of ["iterations", "checkpoints", "snapshots", "drafts"]) {
+    expect(full[list], list).not.toHaveLength(0);
+    const withoutText = full[list].map(
+      (entry: { content: string; baseContent?: string }) => {
+        const { content, baseContent: _baseContent, ...metadata } = entry;
+        // Older CLIs read the default response, so it keeps the stored text.
+        expect(typeof content, list).toBe("string");
+        return { ...metadata, contentLength: content.length };
+      },
+    );
+    expect(compact.body[list], list).toEqual(withoutText);
+  }
+  expect(full.drafts[0].baseContent).toBe(current);
+  // The default response repeats the snapshots under a second name.
+  expect(compact.body).not.toHaveProperty("recoveryPoints");
+  // Also covers the iteration in progress, which repeats the current text.
+  expect(compact.text.split("Current text marker")).toHaveLength(2);
+});
+
 it("restores a prior snapshot only against the version the user inspected", async () => {
   await request(app)
     .post("/api/reviews")

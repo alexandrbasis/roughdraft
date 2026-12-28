@@ -68,7 +68,7 @@ Experimental MCP clients can start the stdio server with:
 roughdraft mcp
 ```
 
-The MCP server exposes tools to read the review index, list pending feedback, watch review events, append replies, and mark items resolved. CriticMarkup in the Markdown file remains the durable source of truth.
+The MCP server exposes tools to read the review index, list pending feedback, watch review events, append replies, and mark items resolved. CriticMarkup in the Markdown file remains the durable source of truth. Messages are newline-delimited JSON, as the [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#stdio) requires. A failed tool call returns `isError` with the reason in its text. The process exits when the client closes stdin.
 ## Parallel reviews and readable links
 
 One detached server serves reviews from different folders. Concurrent CLI starts
@@ -157,6 +157,7 @@ Agents can inspect history and confirm that they processed a completion event:
 
 ```bash
 roughdraft read /absolute/path/to/draft.md
+roughdraft read /absolute/path/to/draft.md --feedback
 roughdraft read /absolute/path/to/draft.md --json
 roughdraft submit /absolute/path/to/draft.md --from /absolute/path/to/edition.md --expected-version <version-from-read> --json
 roughdraft submit /absolute/path/to/draft.md --from - --expected-version <version-from-read> --json
@@ -171,7 +172,11 @@ and how many completed versions exist. A legacy or direct-path version with unkn
 completion shows its first-observed time and is excluded from that count. `--json`
 includes the full saved content, parsed feedback index, version history with a
 nullable completion time, and recovery drafts, checkpoints, and snapshots as
-separate fields. A recovery draft may contain newer unsaved text; it is not the
+separate fields. Stored versions and drafts list metadata and `contentLength`;
+add `--full` to `read --json` or `history --json` to include their text, which
+repeats the whole document once per version. `--feedback` prints only unresolved
+comments, replies, and suggestions, without the document. A resolved comment
+closes its whole thread, including the replies. A recovery draft may contain newer unsaved text; it is not the
 saved document or a completed version. Remote document sessions do not yet provide
 this read contract.
 
@@ -302,6 +307,8 @@ domain             Configure a readable local review address
 status             Show server status
 stop               Stop the managed background server
 watch <path>       Wait for a Done Reviewing event
+read <path>        Read the saved document and live review state
+submit <path>      Save a complete agent edition and hand it to review
 history <path>     Show rounds, acknowledgements and snapshots
 ack <sequence>     Explicitly mark feedback processed (--received for receipt)
 mcp                Start the experimental stdio MCP server
@@ -332,6 +339,9 @@ roughdraft start --port <port>
 roughdraft status --json
 roughdraft stop --all
 roughdraft watch ./draft.md --json
+roughdraft read ./draft.md --feedback
+roughdraft read ./draft.md --json --full
+roughdraft history ./draft.md --json --full
 roughdraft doctor --json
 roughdraft doctor ./draft.md
 roughdraft doctor ./draft.md --json

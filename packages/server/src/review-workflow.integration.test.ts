@@ -244,29 +244,17 @@ class StdioMcpClient {
   }
 
   private write(message: Record<string, unknown>): void {
-    const body = Buffer.from(JSON.stringify(message), "utf8");
-    this.processHandle.child.stdin.write(
-      Buffer.concat([
-        Buffer.from(`Content-Length: ${body.byteLength}\r\n\r\n`, "ascii"),
-        body,
-      ]),
-    );
+    this.processHandle.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
   private readFrames(): void {
     while (true) {
-      const headerEnd = this.buffer.indexOf("\r\n\r\n");
-      if (headerEnd === -1) return;
-      const header = this.buffer.subarray(0, headerEnd).toString("ascii");
-      const match = header.match(/content-length:\s*(\d+)/i);
-      if (!match) throw new Error(`Invalid MCP frame header: ${header}`);
-      const bodyStart = headerEnd + 4;
-      const bodyLength = Number.parseInt(match[1] ?? "0", 10);
-      if (this.buffer.length < bodyStart + bodyLength) return;
-      const body = this.buffer.subarray(bodyStart, bodyStart + bodyLength);
-      this.buffer = this.buffer.subarray(bodyStart + bodyLength);
+      const lineEnd = this.buffer.indexOf("\n");
+      if (lineEnd === -1) return;
+      const line = this.buffer.subarray(0, lineEnd).toString("utf8");
+      this.buffer = this.buffer.subarray(lineEnd + 1);
       this.frameCount += 1;
-      const message = JSON.parse(body.toString("utf8")) as JsonRpcMessage;
+      const message = JSON.parse(line) as JsonRpcMessage;
       if (message.id === undefined || message.id === null) {
         this.notifications.push(message);
         continue;

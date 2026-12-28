@@ -1551,7 +1551,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       });
       return;
     }
-    res.sendFile(absolutePath);
+    // The dotfile policy covers paths inside the project, not the project's own
+    // location. Agents often keep plans in folders such as .claude/plans.
+    res.sendFile(path.relative(projectDir, absolutePath), { root: projectDir });
   });
 
   app.post("/api/assets", (req, res) => {
@@ -1587,7 +1589,8 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   app.use(express.static(staticDirPath));
 
   app.get("/{*splat}", (_req, res) => {
-    res.sendFile(path.join(staticDirPath, "index.html"));
+    // A root keeps this working when Roughdraft is installed under a dot-folder.
+    res.sendFile("index.html", { root: staticDirPath });
   });
 
   return { app, port };

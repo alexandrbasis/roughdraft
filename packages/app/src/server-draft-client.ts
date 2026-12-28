@@ -7,6 +7,7 @@ export interface ServerDraft extends StoredDraft {
 
 export interface ServerDraftClient {
   list(): Promise<ServerDraft[]>;
+  /** Resolves to null when drafts are unsupported or a newer draft replaced this one. */
   put(draft: StoredDraft): Promise<ServerDraft | null>;
   remove(draft: StoredDraft): Promise<boolean>;
 }
@@ -14,6 +15,9 @@ export interface ServerDraftClient {
 // Shared across workspace remounts so an old request cannot overtake a new one.
 const queues = new Map<string, Promise<unknown>>();
 const generations = new Map<string, number>();
+// The newest PUT per tab, until a DELETE follows it. An older PUT that has not
+// started yet is skipped, because the newer one carries the complete text.
+const newestPuts = new Map<string, { superseded: boolean }>();
 
 function parseDraft(value: unknown, documentPath: string): ServerDraft {
   if (!value || typeof value !== "object")
@@ -72,14 +76,12 @@ export function createServerDraftClient(
       .catch(() => {})
       .then(operation);
     queues.set(queueKey, pending);
-    void pending.then(
-      () => {
-        if (queues.get(queueKey) === pending) queues.delete(queueKey);
-      },
-      () => {
-        if (queues.get(queueKey) === pending) queues.delete(queueKey);
-      },
-    );
+    const settle = () => {
+      if (queues.get(queueKey) !== pending) return;
+      queues.delete(queueKey);
+      newestPuts.delete(queueKey);
+    };
+    void pending.then(settle, settle);
     return pending;
   }
   async function request(method: string, body: unknown) {
@@ -145,9 +147,15 @@ export function createServerDraftClient(
       return readDrafts();
     },
     put(draft) {
+      const queueKey = key(draft.tabId);
+      const older = newestPuts.get(queueKey);
+      if (older) older.superseded = true;
+      const current = { superseded: false };
+      newestPuts.set(queueKey, current);
       return enqueue(draft.tabId, async () => {
         if (!(await supported())) return null;
         await initialize();
+        if (current.superseded) return null;
         const saved = parseDraft(
           await request("PUT", { documentPath: canonicalPath, draft }),
           canonicalPath,
@@ -165,6 +173,7 @@ export function createServerDraftClient(
       });
     },
     remove(draft) {
+      newestPuts.delete(key(draft.tabId));
       return enqueue(draft.tabId, async () => {
         if (!(await supported())) return false;
         await initialize();

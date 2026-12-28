@@ -345,6 +345,82 @@ describe("validateRoughdraftMarkdown", () => {
   });
 });
 
+describe("review markers around backticks", () => {
+  const comment =
+    '{>>Please fix this<<}{id="c1" by="user" at="2026-04-28T12:00:00.000Z"}';
+
+  // The validator and the review index scan separately, so check both.
+  function visibleComments(markdown: string): string[] {
+    const texts = extractRoughdraftReviewIndex(markdown).items.map(
+      (item) => item.text,
+    );
+    expect(validateRoughdraftMarkdown(markdown).summary.comments).toBe(
+      texts.length,
+    );
+    return texts;
+  }
+
+  it.each([
+    [
+      "an unpaired backtick in an earlier paragraph",
+      `Press the \` key.\n\nThis is wrong. ${comment}\n\nUse \`npm test\`.\n`,
+    ],
+    [
+      "an escaped backtick in an earlier paragraph",
+      `Type \\\` to quote.\n\nThis is wrong. ${comment}\n\nUse \`npm test\`.\n`,
+    ],
+    [
+      "an escaped backtick in the same paragraph",
+      `Type \\\` to quote. ${comment} Use \`npm test\`.\n`,
+    ],
+    [
+      "an unpaired backtick before a later code fence",
+      `Press the \` key.\n\nThis is wrong. ${comment}\n\n\`\`\`js\nrun();\n\`\`\`\n`,
+    ],
+    [
+      "an unmatched run of two backticks before a single backtick",
+      `Two \`\` ticks. ${comment} One \` tick.\n`,
+    ],
+  ])("keeps a comment visible after %s", (_case, markdown) => {
+    expect(visibleComments(markdown)).toEqual(["Please fix this"]);
+  });
+
+  it("does not let an unpaired backtick swallow the start of a code fence", () => {
+    const markdown = [
+      "Press the ` key.",
+      "",
+      "~~~md",
+      "Type ` and {>>literal example<<}",
+      "~~~",
+      "",
+      `This is wrong. ${comment}`,
+      "",
+    ].join("\n");
+
+    expect(visibleComments(markdown)).toEqual(["Please fix this"]);
+  });
+
+  it.each([
+    ["a code span", "Use `{>>literal<<}` here."],
+    [
+      "a double-backtick span that contains a backtick",
+      "Use ``a ` tick {>>literal<<}`` here.",
+    ],
+    [
+      "a span that crosses one line break",
+      "Use `code that\nwraps {>>literal<<} here` now.",
+    ],
+    [
+      "a one-backtick span that contains a run of two",
+      "Use `one `` two {>>literal<<} still one` here.",
+    ],
+  ])("ignores review markers inside %s", (_case, sentence) => {
+    expect(visibleComments(`${sentence} ${comment}\n`)).toEqual([
+      "Please fix this",
+    ]);
+  });
+});
+
 describe("extractRoughdraftReviewIndex", () => {
   it("extracts comments, anchored comments, replies, and suggestions", () => {
     const index = extractRoughdraftReviewIndex(
@@ -681,5 +757,50 @@ describe("RFM mutation helpers", () => {
       id: "s1",
       status: "resolved",
     });
+  });
+
+  it("counts no reply of a resolved inline thread as unresolved", () => {
+    const markdown = [
+      'Claim {>>Needs proof<<}{id="c1" by="user" at="2026-04-28T12:00:00.000Z"}{>>Added one<<}{id="c2" by="AI" at="2026-04-28T12:01:00.000Z" re="c1"}{>>Thanks<<}{id="c3" by="user" at="2026-04-28T12:02:00.000Z" re="c2"}.',
+      "",
+      'Other {>>Still open<<}{id="c4" by="user" at="2026-04-28T12:03:00.000Z"}.',
+      "",
+    ].join("\n");
+
+    const resolved = markRoughdraftResolved(markdown, { targetId: "c1" });
+
+    expect(extractRoughdraftReviewIndex(resolved).summary.unresolved).toBe(1);
+  });
+
+  it("counts no reply of a resolved endmatter thread as unresolved", () => {
+    const markdown = [
+      "Claim {>>Needs proof<<}{#c1}.",
+      "",
+      "Other {>>Still open<<}{#c4}.",
+      "",
+      "---",
+      "comments:",
+      "  c1:",
+      "    by: user",
+      '    at: "2026-04-28T12:00:00.000Z"',
+      "  c2:",
+      "    body: Added one",
+      "    by: AI",
+      '    at: "2026-04-28T12:01:00.000Z"',
+      "    re: c1",
+      "  c3:",
+      "    body: Thanks",
+      "    by: user",
+      '    at: "2026-04-28T12:02:00.000Z"',
+      "    re: c2",
+      "  c4:",
+      "    by: user",
+      '    at: "2026-04-28T12:03:00.000Z"',
+      "",
+    ].join("\n");
+
+    const resolved = markRoughdraftResolved(markdown, { targetId: "c1" });
+
+    expect(extractRoughdraftReviewIndex(resolved).summary.unresolved).toBe(1);
   });
 });

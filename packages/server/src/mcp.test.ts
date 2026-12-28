@@ -263,4 +263,25 @@ describe("mcp", () => {
 
     expect(fs.readFileSync(documentPath, "utf8")).toBe(original);
   });
+
+  it("omits a resolved thread from pending feedback but keeps an open one", async () => {
+    fs.writeFileSync(
+      documentPath,
+      [
+        'Done {>>Needs proof<<}{id="c1" by="user" at="2026-04-28T12:00:00.000Z" status="resolved"}{>>Added one<<}{id="c2" by="AI" at="2026-04-28T12:01:00.000Z" re="c1"}{>>Thanks<<}{id="c3" by="user" at="2026-04-28T12:02:00.000Z" re="c2"}.',
+        "",
+        'Open {>>Cite it<<}{id="c4" by="user" at="2026-04-28T12:03:00.000Z"}{>>Which source?<<}{id="c5" by="AI" at="2026-04-28T12:04:00.000Z" re="c4"}.',
+        "",
+      ].join("\n"),
+    );
+
+    const result = (await callTool(
+      "roughdraft_get_pending_feedback",
+      { documentPath },
+      { ROUGHDRAFT_STATE_FILE: stateFile },
+      fetch,
+    )) as { items: Array<{ id: string }> };
+
+    expect(result.items.map((item) => item.id)).toEqual(["c4", "c5"]);
+  });
 });

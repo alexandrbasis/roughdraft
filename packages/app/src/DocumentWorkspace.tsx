@@ -196,6 +196,24 @@ function formatFileCopyPreview(value: string) {
   return `${normalized.slice(0, FILE_COPY_PREVIEW_MAX_LENGTH - 1)}...`;
 }
 
+// A component, so that the whole-document conversion runs only while the menu is
+// open and never on a keystroke.
+function FileCopyPreview({
+  action,
+  source,
+}: {
+  action: FileCopyAction;
+  source: string;
+}) {
+  return useMemo(
+    () =>
+      formatFileCopyPreview(
+        action === "rich-text" ? markdownToPlainText(source) : source,
+      ),
+    [action, source],
+  );
+}
+
 async function writePlainTextToClipboard(text: string) {
   await writeTextToClipboard(text);
 }
@@ -1545,15 +1563,11 @@ export function DocumentWorkspace({
     documentEditorViewMode === "rich-text"
       ? "Switch to code view"
       : "Switch to rich text view";
-  const fileCopyPreviewByAction: Record<FileCopyAction, string> = {
-    path: formatFileCopyPreview(
-      documentCopyPath ?? activeDocumentPath ?? documentFilenameLabel,
-    ),
-    filename: formatFileCopyPreview(documentFilenameLabel),
-    markdown: formatFileCopyPreview(documentPage?.content ?? ""),
-    "rich-text": formatFileCopyPreview(
-      documentPage ? markdownToPlainText(documentPage.content) : "",
-    ),
+  const fileCopySourceByAction: Record<FileCopyAction, string> = {
+    path: documentCopyPath ?? activeDocumentPath ?? documentFilenameLabel,
+    filename: documentFilenameLabel,
+    markdown: documentPage?.content ?? "",
+    "rich-text": documentPage?.content ?? "",
   };
   const activeDocumentInteractionMode = documentInteractionModeOptions.find(
     (option) => option.value === documentInteractionMode,
@@ -2309,7 +2323,10 @@ export function DocumentWorkspace({
                                   : label}
                               </span>
                               <span className="truncate text-[0.66rem] leading-none text-stone-400 dark:text-slate-500">
-                                {fileCopyPreviewByAction[action]}
+                                <FileCopyPreview
+                                  action={action}
+                                  source={fileCopySourceByAction[action]}
+                                />
                               </span>
                             </span>
                             {copiedFileAction === action ? (

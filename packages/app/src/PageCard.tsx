@@ -64,6 +64,7 @@ import { useReviewLayoutShiftAnimation } from "./useReviewLayoutShiftAnimation";
 
 export type DocumentSaveState = "saved" | "unsaved" | "saving" | "error";
 export const DOCUMENT_AUTOSAVE_DELAY_MS = 10_000;
+const OUTLINE_UPDATE_DELAY_MS = 200;
 
 export type ManualSaveResult =
   | { status: "saved" }
@@ -2450,8 +2451,20 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
   );
   const [richTextSourceVersion, setRichTextSourceVersion] = useState(0);
 
+  // Building the outline parses the whole document, so wait for a typing pause.
+  const outlinePublishedRef = useRef(false);
   useEffect(() => {
-    onOutlineChange?.(getDocumentOutline(markdown));
+    if (!onOutlineChange) return;
+    const publish = () => {
+      outlinePublishedRef.current = true;
+      onOutlineChange(getDocumentOutline(markdown));
+    };
+    if (!outlinePublishedRef.current) {
+      publish();
+      return;
+    }
+    const timer = setTimeout(publish, OUTLINE_UPDATE_DELAY_MS);
+    return () => clearTimeout(timer);
   }, [markdown, onOutlineChange]);
 
   if (!saveQueueRef.current) {
@@ -2750,9 +2763,11 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
     };
   }, []);
 
+  // The rich-text surface reports its own rail from editor state. Parsing the
+  // Markdown again is needed only in code view.
   const hasCommentRailSpace = useMemo(
-    () => criticMarkdownHasReviewRail(markdown),
-    [markdown],
+    () => editorViewMode === "code" && criticMarkdownHasReviewRail(markdown),
+    [editorViewMode, markdown],
   );
 
   useEffect(() => {

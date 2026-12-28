@@ -122,6 +122,66 @@ it("migrates a legacy inbox entry if the old process stopped after journaling Do
   expect(response.body).toMatchObject([{ status: "completed" }]);
 });
 
+it("starts and recovers other documents when a registered path is no longer readable", async () => {
+  const blockedPath = path.join(project, "blocked.md");
+  fs.writeFileSync(blockedPath, "# Blocked\n");
+  const first = createApp({ stateDirectory }).app;
+  await request(first)
+    .post("/api/reviews")
+    .send({ documentPath: blockedPath })
+    .expect(201);
+  // The agent's submission reached the file, then the server stopped before it
+  // could register the review.
+  const submitted = "# AppsFlyer\n\nAgent edition\n";
+  first.locals.reviewDatabase.prepareWrite(
+    documentPath,
+    submitted,
+    undefined,
+    "agent",
+  );
+  fs.writeFileSync(documentPath, submitted);
+  first.locals.reviewDatabase.close();
+  // A directory fails to read for every user, unlike mode 000 for root.
+  fs.unlinkSync(blockedPath);
+  fs.mkdirSync(blockedPath);
+
+  const restarted = createApp({ stateDirectory }).app;
+
+  const reviews = await request(restarted).get("/api/reviews").expect(200);
+  expect(
+    reviews.body.find(
+      (review: { documentPath: string }) =>
+        review.documentPath === fs.realpathSync(documentPath),
+    ),
+  ).toMatchObject({ status: "pending" });
+});
+
+it("lets two servers on one state directory both complete reviews", async () => {
+  fs.writeFileSync(path.join(project, "other.md"), "# Other\n");
+  const first = createApp({ stateDirectory }).app;
+  const second = createApp({ stateDirectory }).app;
+
+  const completions = [];
+  for (const [app, file] of [
+    [first, "draft.md"],
+    [second, "other.md"],
+    [first, "other.md"],
+  ] as const) {
+    completions.push(
+      await request(app)
+        .post("/api/review-events")
+        .send({ projectPath: project, path: file }),
+    );
+  }
+
+  expect(completions.map((response) => response.status)).toEqual([
+    201, 201, 201,
+  ]);
+  const [a, b, c] = completions.map((response) => response.body.event.sequence);
+  expect(a).toBeLessThan(b);
+  expect(b).toBeLessThan(c);
+});
+
 it("reports lost or replaced history instead of silently waiting behind an impossible cursor", async () => {
   const app = createApp({ stateDirectory }).app;
   const response = await request(app).post("/api/review-events/watch").send({

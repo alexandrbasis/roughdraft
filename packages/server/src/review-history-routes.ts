@@ -5,6 +5,10 @@ import type { Express, Request, Response } from "express";
 import { type ReviewDatabase, ReviewDatabaseError } from "./review-database.js";
 import { MarkdownConflictError } from "./atomic-markdown.js";
 
+function describe<T extends { content: string }>({ content, ...entry }: T) {
+  return { ...entry, contentLength: content.length };
+}
+
 export function installReviewHistoryRoutes(
   app: Express,
   db: ReviewDatabase,
@@ -71,13 +75,31 @@ export function installReviewHistoryRoutes(
       const file = documentPath(req.query.documentPath, true);
       const content = fs.readFileSync(file, "utf8");
       db.observeRevision(file, content);
+      const version = createHash("sha256").update(content).digest("hex");
+      res.setHeader("Cache-Control", "no-store");
+      // Agents read this often. Stored versions repeat the whole document, so
+      // this form sends the current text once and describes the rest.
+      if (req.query.content === "current") {
+        const current = db.currentIteration(file, content);
+        res.json({
+          documentPath: file,
+          content,
+          version,
+          editingState: db.documentEditingState(file),
+          ...db.versionSummaries(file),
+          currentIteration: current && describe(current),
+          drafts: db
+            .listDrafts(file)
+            .map(({ baseContent: _baseContent, ...draft }) => describe(draft)),
+        });
+        return;
+      }
       const iterations = db.completedIterations(file);
       const recoveryPoints = db.recoveryPoints(file);
-      res.setHeader("Cache-Control", "no-store");
       res.json({
         documentPath: file,
         content,
-        version: createHash("sha256").update(content).digest("hex"),
+        version,
         editingState: db.documentEditingState(file),
         iterations,
         currentIteration: db.currentIteration(file, content),
@@ -91,7 +113,12 @@ export function installReviewHistoryRoutes(
   app.get(
     "/api/reviews/history",
     route((req, res) =>
-      res.json(db.history(documentPath(req.query.documentPath))),
+      res.json(
+        db.history(
+          documentPath(req.query.documentPath),
+          req.query.content !== "none",
+        ),
+      ),
     ),
   );
   app.get(

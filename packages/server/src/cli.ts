@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   extractRoughdraftReviewIndex,
+  pendingRoughdraftItems,
   type RfmDiagnostic,
+  type RfmReviewItem,
   validateRoughdraftMarkdown,
 } from "@roughdraft/rfm";
 import {
@@ -186,6 +188,8 @@ interface ParsedCommandOptions {
   expectedVersion?: string;
   consumerId?: string;
   received?: boolean;
+  feedback?: boolean;
+  full?: boolean;
   all: boolean;
   batchWindowSeconds: number;
   help: boolean;
@@ -219,7 +223,7 @@ const currentServerRoot = path.resolve(
   fileURLToPath(new URL("../../..", import.meta.url)),
 );
 
-function readPackageVersion(): string {
+export function readPackageVersion(): string {
   try {
     const packageJsonPath = path.join(currentServerRoot, "package.json");
     const parsed = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
@@ -231,6 +235,33 @@ function readPackageVersion(): string {
   } catch {}
 
   return "0.0.0";
+}
+
+/**
+ * Every stored version repeats the whole document, so a payload can grow to many
+ * times the document size. Keep each version's metadata and text length only.
+ */
+function omitStoredContent<T extends object>(payload: T): T {
+  return Object.fromEntries(
+    Object.entries(payload).map(([key, value]) => [
+      key,
+      Array.isArray(value) ? value.map(withoutContent) : withoutContent(value),
+    ]),
+  ) as T;
+}
+
+function withoutContent(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || !("content" in entry))
+    return entry;
+  const {
+    content,
+    baseContent: _baseContent,
+    ...metadata
+  } = entry as { content: unknown; baseContent?: unknown };
+  return {
+    ...metadata,
+    contentLength: typeof content === "string" ? content.length : 0,
+  };
 }
 
 function emitJson(log: (message: string) => void, value: unknown) {
@@ -313,6 +344,8 @@ function parseCommandOptions(
     allowPort?: boolean;
     allowWatch?: boolean;
     allowAck?: boolean;
+    allowFeedback?: boolean;
+    allowFull?: boolean;
     allowSubmit?: boolean;
   },
 ): ParsedCommandOptions {
@@ -375,6 +408,18 @@ function parseCommandOptions(
     if (arg === "--all") {
       if (!options.allowAll) throw new Error(`Unknown flag: ${arg}`);
       parsed.all = true;
+      continue;
+    }
+
+    if (arg === "--full") {
+      if (!options.allowFull) throw new Error(`Unknown flag: ${arg}`);
+      parsed.full = true;
+      continue;
+    }
+
+    if (arg === "--feedback") {
+      if (!options.allowFeedback) throw new Error(`Unknown flag: ${arg}`);
+      parsed.feedback = true;
       continue;
     }
 
@@ -1131,7 +1176,7 @@ function printCommandHelp(
     log("Usage:");
     log(
       command === "history"
-        ? "  roughdraft history <path> [--json]"
+        ? "  roughdraft history <path> [--full] [--json]"
         : "  roughdraft ack <sequence> --consumer-id <id> [--received] [--json]",
     );
     log("");
@@ -1141,6 +1186,10 @@ function printCommandHelp(
         : "Marks an event processed by this consumer. Use --received to record receipt only.",
     );
     log("  --json               Print machine-readable output");
+    if (command === "history")
+      log(
+        "  --full               With --json, include the text of each snapshot",
+      );
     log("  --state-file <path>   Server state file");
     log("  --state-dir <dir>     Directory containing server.json");
     return;
@@ -1148,7 +1197,7 @@ function printCommandHelp(
 
   if (command === "read") {
     log("Usage:");
-    log("  roughdraft read <path> [--json]");
+    log("  roughdraft read <path> [--feedback | --full] [--json]");
     log("");
     log(
       "Reads saved Markdown, feedback, completed versions, and active editing state without opening a review.",
@@ -1160,7 +1209,13 @@ function printCommandHelp(
       "Requires a running local Roughdraft server; remote sessions are not supported.",
     );
     log(
-      "  --json               Include full content and recovery data as JSON",
+      "  --feedback           Print unresolved feedback without the document",
+    );
+    log(
+      "  --json               Print the document, feedback, and version list as JSON",
+    );
+    log(
+      "  --full               With --json, include the text of every version and draft",
     );
     log("  --state-file <path>   Server state file");
     log("  --state-dir <dir>     Directory containing server.json");
@@ -1233,6 +1288,9 @@ function printAgentHelp(log: (message: string) => void) {
   log("");
   log(
     "For reviews, reuse the configured CLI installation and state directory, and open the URL printed by `roughdraft open` unchanged.",
+  );
+  log(
+    "After the review, `roughdraft read <path> --feedback` lists the unresolved feedback without the document text.",
   );
   log(
     "If sandbox permissions block the state lock or localhost check, retry the same command with the required host access. Use --state-dir only when you intend to create an isolated server with its own domain settings and review history.",
@@ -1511,11 +1569,18 @@ async function runRemoteOpen(
   );
   eventsUrl.searchParams.set("role", "cli");
 
+  // The signal also controls the response body, so stop the timer once connected.
+  // Otherwise it would end the live session.
+  const connection = new AbortController();
+  const connectTimer = setTimeout(
+    () => connection.abort(new Error("Timed out while connecting.")),
+    SSE_CONNECT_TIMEOUT_MS,
+  );
   let eventsResponse: Response;
   try {
     eventsResponse = await deps.fetchImpl(eventsUrl.toString(), {
       headers: { Accept: "text/event-stream", ...authHeaders },
-      signal: AbortSignal.timeout(SSE_CONNECT_TIMEOUT_MS),
+      signal: connection.signal,
     });
   } catch (error) {
     deps.error(
@@ -1524,6 +1589,8 @@ async function runRemoteOpen(
       }`,
     );
     return 1;
+  } finally {
+    clearTimeout(connectTimer);
   }
 
   if (!eventsResponse.ok || !eventsResponse.body) {
@@ -2477,9 +2544,11 @@ async function getReviewDocument(
   fetchImpl: typeof fetch,
   serverUrl: string,
   documentPath: string,
+  full = false,
 ): Promise<ReviewDocumentPayload> {
   const url = new URL("/api/reviews/document", serverUrl);
   url.searchParams.set("documentPath", documentPath);
+  if (!full) url.searchParams.set("content", "current");
   const payload = (await requestReviewApi(
     fetchImpl,
     url,
@@ -2498,13 +2567,15 @@ async function getReviewDocument(
     !Array.isArray(payload.snapshots)
   )
     throw new Error("Roughdraft returned an invalid document read response.");
-  return payload;
+  // An older server ignores the parameter and still sends every version.
+  return full ? payload : omitStoredContent(payload);
 }
 
 export async function getReviewHistory(
   fetchImpl: typeof fetch,
   target: ReviewApiTarget,
   documentPath: string,
+  full = false,
 ): Promise<ReviewHistoryPayload> {
   if (!(await supportsReviewApi(fetchImpl, target, "reviewHistory"))) {
     throw new Error(
@@ -2513,7 +2584,12 @@ export async function getReviewHistory(
   }
   const url = new URL("/api/reviews/history", reviewApiUrl(target));
   url.searchParams.set("documentPath", documentPath);
-  return (await requestReviewApi(fetchImpl, url)) as ReviewHistoryPayload;
+  if (!full) url.searchParams.set("content", "none");
+  const payload = (await requestReviewApi(
+    fetchImpl,
+    url,
+  )) as ReviewHistoryPayload;
+  return full ? payload : omitStoredContent(payload);
 }
 
 export async function acknowledgeReviewEvent(
@@ -2711,6 +2787,20 @@ function relativeDisplayPath(cwd: string, absolutePath: string): string {
   return relativePath && !relativePath.startsWith("..")
     ? relativePath
     : absolutePath;
+}
+
+function formatFeedbackItem(item: RfmReviewItem): string {
+  const kind = item.suggestionKind ?? item.kind;
+  const target = item.parentId
+    ? ` to ${item.parentId}`
+    : item.anchorText
+      ? ` on ${JSON.stringify(item.anchorText)}`
+      : "";
+  const text =
+    item.suggestionKind === "substitution"
+      ? `replace ${JSON.stringify(item.originalText)} with ${JSON.stringify(item.replacementText)}`
+      : item.text;
+  return `[${item.id}] line ${item.line}, ${kind} by ${item.author ?? "unknown"}${target}: ${text}`;
 }
 
 function formatMarkdownDiagnostic(diagnostic: RfmDiagnostic): string {
@@ -3236,13 +3326,21 @@ export async function runCli(
     if (command === "read") {
       let options: ParsedCommandOptions;
       try {
-        options = parseCommandOptions(rest, {});
+        options = parseCommandOptions(rest, {
+          allowFeedback: true,
+          allowFull: true,
+        });
         if (options.help) {
           printCommandHelp(command, deps.log);
           return 0;
         }
-        if (options.positionals.length !== 1)
-          throw new Error("Usage: roughdraft read <path> [--json]");
+        if (
+          options.positionals.length !== 1 ||
+          (options.feedback && options.full)
+        )
+          throw new Error(
+            "Usage: roughdraft read <path> [--feedback | --full] [--json]",
+          );
       } catch (error) {
         deps.error(error instanceof Error ? error.message : "Invalid usage.");
         return USAGE_ERROR;
@@ -3268,10 +3366,32 @@ export async function runCli(
           deps.fetchImpl,
           server.url,
           documentPath,
+          options.full,
         );
         const reviewIndex = extractRoughdraftReviewIndex(document.content);
-        if (parsed.global.json || options.json) {
-          emitJson(deps.log, { ...document, reviewIndex });
+        const json = parsed.global.json || options.json;
+        if (options.feedback) {
+          const items = pendingRoughdraftItems(reviewIndex.items);
+          if (json) {
+            emitJson(deps.log, {
+              documentPath: document.documentPath,
+              version: document.version,
+              editingState: document.editingState,
+              items,
+              diagnostics: reviewIndex.diagnostics,
+              summary: reviewIndex.summary,
+            });
+          } else {
+            deps.log(`Document: ${document.documentPath}`);
+            deps.log(`Review state: ${document.editingState}`);
+            deps.log(`Unresolved feedback: ${items.length}`);
+            for (const item of items) deps.log(formatFeedbackItem(item));
+          }
+        } else if (json) {
+          emitJson(deps.log, {
+            ...document,
+            reviewIndex,
+          });
         } else {
           deps.log(`Document: ${document.documentPath}`);
           deps.log(`Review state: ${document.editingState}`);
@@ -3310,14 +3430,17 @@ export async function runCli(
       let options: ParsedCommandOptions;
       let sequence: number | undefined;
       try {
-        options = parseCommandOptions(rest, { allowAck: command === "ack" });
+        options = parseCommandOptions(rest, {
+          allowAck: command === "ack",
+          allowFull: command === "history",
+        });
         if (options.help) {
           printCommandHelp(command, deps.log);
           return 0;
         }
         if (options.positionals.length !== 1)
           throw new Error(
-            `Usage: roughdraft ${command} ${command === "history" ? "<path> [--json]" : "<sequence> --consumer-id <id> [--received] [--json]"}`,
+            `Usage: roughdraft ${command} ${command === "history" ? "<path> [--full] [--json]" : "<sequence> --consumer-id <id> [--received] [--json]"}`,
           );
         if (command === "ack") {
           const rawSequence = options.positionals[0] ?? "";
@@ -3347,6 +3470,7 @@ export async function runCli(
             deps.fetchImpl,
             server.status,
             documentPath,
+            options.full,
           );
           if (json) emitJson(deps.log, history);
           else {
@@ -3412,7 +3536,7 @@ export async function runCli(
       deps = applyWatchEnvOverrides(deps, options);
       const json = parsed.global.json || options.json;
       shouldPrintUpdateNotice = !json;
-      return runWatch(deps, options.positionals[0] ?? "", options, json);
+      return await runWatch(deps, options.positionals[0] ?? "", options, json);
     }
 
     if (command === "mcp") {
@@ -3433,8 +3557,8 @@ export async function runCli(
       }
 
       const { startMcpServer } = await import("./mcp.js");
-      startMcpServer({ env: deps.env, fetchImpl: deps.fetchImpl });
-      return new Promise<number>(() => {});
+      await startMcpServer({ env: deps.env, fetchImpl: deps.fetchImpl });
+      return 0;
     }
 
     if (command === "doctor") {
@@ -3656,8 +3780,7 @@ export async function runCli(
 
     return USAGE_ERROR;
   } catch (error) {
-    if (!(error instanceof TrackedServerUnavailableError)) throw error;
-    deps.error(error.message);
+    deps.error(error instanceof Error ? error.message : String(error));
     return 1;
   } finally {
     if (shouldPrintUpdateNotice) {
