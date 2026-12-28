@@ -116,9 +116,10 @@ export class ReviewEventQueue {
       this.journalPath || this.persistence
         ? [...this.events, event]
         : retainEvents([...this.events, event], event.projectPath);
-    const nextSequence = this.nextSequence + 1;
 
+    // Persistence may assign a later sequence if another server shares its state.
     this.persistence?.appendEvent(event, writeId);
+    const nextSequence = event.sequence + 1;
 
     if (this.journalPath) {
       persistJournal(this.journalPath, {

@@ -841,6 +841,55 @@ describe("createApp", () => {
     expect(preview.body).toEqual(screenshot);
   });
 
+  it("serves images when the project folder is under a dot-directory", async () => {
+    const plansDir = path.join(projectDir, ".claude", "plans");
+    fs.mkdirSync(path.join(plansDir, "images"), { recursive: true });
+    fs.writeFileSync(path.join(plansDir, "images", "flow.png"), "png bytes");
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+    const response = await request(app)
+      .get("/api/files")
+      .query({ projectPath: plansDir, path: "./images/flow.png" });
+
+    expect(response.status).toBe(200);
+    expect(response.headers["content-type"]).toMatch(/^image\/png/);
+    expect(response.body.toString()).toBe("png bytes");
+  });
+
+  it.each([
+    ["a plain folder", ""],
+    ["a dot-directory", ".claude/plans"],
+  ])("refuses dotfiles inside a project in %s", async (_case, folder) => {
+    const project = path.join(projectDir, folder);
+    fs.mkdirSync(path.join(project, ".private"), { recursive: true });
+    fs.writeFileSync(path.join(project, ".env"), "SECRET=1\n");
+    fs.writeFileSync(path.join(project, ".private", "key.txt"), "SECRET=1\n");
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+    for (const file of [".env", ".private/key.txt"]) {
+      const response = await request(app)
+        .get("/api/files")
+        .query({ projectPath: project, path: file });
+      expect(response.status, file).toBeGreaterThanOrEqual(400);
+      expect(response.text, file).not.toContain("SECRET");
+    }
+  });
+
+  it("serves review routes when the app is installed under a dot-directory", async () => {
+    const staticDirPath = path.join(projectDir, ".nvm", "app", "dist");
+    fs.mkdirSync(staticDirPath, { recursive: true });
+    fs.writeFileSync(
+      path.join(staticDirPath, "index.html"),
+      "<title>Roughdraft app</title>",
+    );
+    const { app } = createApp({ homeDir, staticDirPath });
+
+    const response = await request(app).get("/my-project/my-review");
+
+    expect(response.status).toBe(200);
+    expect(response.text).toContain("Roughdraft app");
+  });
+
   it("advertises remote-document support in the status capabilities", async () => {
     const { app } = createApp({ homeDir, staticDirPath: projectDir });
     const response = await request(app).get("/api/status");

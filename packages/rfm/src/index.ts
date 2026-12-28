@@ -319,9 +319,9 @@ export function validateRoughdraftMarkdown(
       continue;
     }
 
-    const codeSpanEnd = matchInlineCodeSpan(markdown, offset);
-    if (codeSpanEnd !== null) {
-      offset = codeSpanEnd;
+    const textOffset = skipBackticks(markdown, offset);
+    if (textOffset !== null) {
+      offset = textOffset;
       continue;
     }
 
@@ -542,9 +542,9 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       continue;
     }
 
-    const codeSpanEnd = matchInlineCodeSpan(markdown, offset);
-    if (codeSpanEnd !== null) {
-      offset = codeSpanEnd;
+    const textOffset = skipBackticks(markdown, offset);
+    if (textOffset !== null) {
+      offset = textOffset;
       continue;
     }
 
@@ -615,9 +615,26 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       comments: items.filter((item) => item.kind === "comment").length,
       replies: items.filter((item) => item.kind === "reply").length,
       suggestions: items.filter((item) => item.kind === "suggestion").length,
-      unresolved: items.filter((item) => item.status !== "resolved").length,
+      unresolved: pendingRoughdraftItems(items).length,
     },
   };
+}
+
+/** Items still open for a response. A resolved item closes its whole thread. */
+export function pendingRoughdraftItems(
+  items: RfmReviewItem[],
+): RfmReviewItem[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return items.filter((item) => {
+    const visited = new Set<string>();
+    let current: RfmReviewItem | undefined = item;
+    while (current && !visited.has(current.id)) {
+      if (current.status === "resolved") return false;
+      visited.add(current.id);
+      current = current.parentId ? byId.get(current.parentId) : undefined;
+    }
+    return true;
+  });
 }
 
 export function appendRoughdraftDocumentComment(
@@ -822,16 +839,46 @@ function matchFence(
   return { fence };
 }
 
-function matchInlineCodeSpan(markdown: string, offset: number): number | null {
+// A blank line, or a line that starts a heading, list item, table row, fence,
+// setext underline, or thematic break. Inline code cannot continue past one.
+const BLOCK_BOUNDARY_PATTERN =
+  /^[ \t]*(?:$|#{1,6}(?:[ \t]|$)|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|\||`{3,}|~{3,}|(?:=+|-{2,}|\*{3,}|_{3,})$)/;
+
+function inlineBlockEnd(markdown: string, offset: number): number {
+  const lineStart = markdown.lastIndexOf("\n", offset) + 1;
+  let end = nextLineOffset(markdown, offset);
+  if (/^[ \t]{0,3}#{1,6}[ \t]/.test(markdown.slice(lineStart, end))) return end;
+
+  while (end < markdown.length) {
+    const nextEnd = nextLineOffset(markdown, end);
+    const line = markdown.slice(end, nextEnd).trimEnd();
+    if (BLOCK_BOUNDARY_PATTERN.test(line)) break;
+    end = nextEnd;
+  }
+  return end;
+}
+
+/**
+ * Returns the offset after a code span, an unpaired backtick run, or an escaped
+ * backtick. An unpaired run is ordinary text: pairing it with a backtick in a
+ * later block would hide the review comments in between.
+ */
+function skipBackticks(markdown: string, offset: number): number | null {
+  if (markdown[offset] === "\\") {
+    const escaped = markdown[offset + 1];
+    return escaped === "`" || escaped === "\\" ? offset + 2 : null;
+  }
   if (markdown[offset] !== "`") return null;
 
-  let length = 1;
-  while (markdown[offset + length] === "`") {
-    length += 1;
-  }
+  let contentStart = offset + 1;
+  while (markdown[contentStart] === "`") contentStart += 1;
+  const length = contentStart - offset;
 
-  const closing = markdown.indexOf("`".repeat(length), offset + length);
-  return closing === -1 ? null : closing + length;
+  const block = markdown.slice(contentStart, inlineBlockEnd(markdown, offset));
+  for (const run of block.matchAll(/`+/g)) {
+    if (run[0].length === length) return contentStart + run.index + length;
+  }
+  return contentStart;
 }
 
 function parseComment(

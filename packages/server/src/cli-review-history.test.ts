@@ -506,11 +506,9 @@ describe("review history and delivery acknowledgements", () => {
       id: 1,
       method: "tools/list",
     });
-    input.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    input.write(`${body}\n`);
     await new Promise((resolve) => setImmediate(resolve));
-    const [header, payload] = written.split("\r\n\r\n");
-    expect(header).toBe(`Content-Length: ${Buffer.byteLength(payload)}`);
-    const tools = JSON.parse(payload).result.tools;
+    const tools = JSON.parse(written).result.tools;
     expect(tools.map((t: { name: string }) => t.name)).toContain(
       "roughdraft_get_review_history",
     );
@@ -521,7 +519,7 @@ describe("review history and delivery acknowledgements", () => {
       tools.find(
         (t: { name: string }) => t.name === "roughdraft_watch_review_events",
       ).inputSchema.properties.consumerId,
-    ).toEqual({ type: "string" });
+    ).toMatchObject({ type: "string" });
     input.destroy();
     output.destroy();
   });

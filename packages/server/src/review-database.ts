@@ -473,20 +473,22 @@ export class ReviewDatabase {
       .prepare("SELECT payload FROM events ORDER BY sequence")
       .all()
       .map((row) => decode<ReviewCompletedEvent>(row));
-    const cursor = this.db
-      .prepare("SELECT value FROM metadata WHERE key='next-sequence'")
-      .get() as { value: string } | undefined;
-    return {
-      events,
-      nextSequence: Math.max(
-        Number(cursor?.value ?? 1),
-        (events.at(-1)?.sequence ?? 0) + 1,
-      ),
-    };
+    return { events, nextSequence: this.nextEventSequence() };
   }
 
+  private nextEventSequence(): number {
+    const { value } = this.db
+      .prepare(
+        "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='next-sequence'),1), COALESCE((SELECT MAX(sequence) FROM events),0)+1) AS value",
+      )
+      .get() as { value: number };
+    return value;
+  }
+
+  /** Stores the event and sets its sequence, which another server may have moved. */
   appendEvent(event: ReviewCompletedEvent, writeId?: string): void {
     this.transaction(() => {
+      event.sequence = Math.max(event.sequence, this.nextEventSequence());
       const writeRow = writeId
         ? this.db
             .prepare("SELECT payload FROM file_writes WHERE id=?")
@@ -707,9 +709,10 @@ export class ReviewDatabase {
     } else if (!write.completion) {
       this.setIterationState(write.documentPath, "editing");
     }
+    // Snapshots and revisions keep both texts. Only pending writes need them here.
     this.db
       .prepare(
-        "UPDATE file_writes SET status='applied' WHERE id=? AND status='pending'",
+        "UPDATE file_writes SET status='applied',payload=json_remove(payload,'$.before','$.after') WHERE id=? AND status='pending'",
       )
       .run(id);
   }
@@ -827,22 +830,54 @@ export class ReviewDatabase {
       .all(canonical(documentPath)) as unknown as DocumentRevision[];
   }
 
-  completedIterations(documentPath: string): CompletedIteration[] {
+  /**
+   * The same lists as completedIterations, revisions, and recoveryPoints without
+   * their text, which repeats the document once per version.
+   */
+  versionSummaries(documentPath: string) {
     documentPath = canonical(documentPath);
+    this.ensureOriginalIteration(documentPath);
+    const list = (columns: string, table: string, order: string) =>
+      this.db
+        .prepare(
+          `SELECT ${columns},length(content) AS contentLength FROM ${table} WHERE document_path=? ORDER BY ${order}`,
+        )
+        .all(documentPath);
+    return {
+      iterations: list(
+        "id,number,version,source,actor,author,created_at AS createdAt,completed_at AS completedAt",
+        "document_iterations",
+        "number",
+      ),
+      checkpoints: list(
+        "id,number,version,source,created_at AS createdAt",
+        "document_revisions",
+        "number",
+      ),
+      snapshots: this.recoveryPoints(documentPath, false),
+    };
+  }
+
+  private ensureOriginalIteration(documentPath: string): void {
     // Direct-path browser reviews have no handoff call. The first request
     // presents the current bytes as an original edition without assigning an
     // author to earlier checkpoints.
-    if (!this.latestIteration(documentPath) && fs.existsSync(documentPath)) {
-      this.transaction(() => {
-        if (!this.latestIteration(documentPath))
-          this.completeIteration(
-            documentPath,
-            fs.readFileSync(documentPath, "utf8"),
-            "unknown",
-            "Original",
-          );
-      });
-    }
+    if (this.latestIteration(documentPath) || !fs.existsSync(documentPath))
+      return;
+    this.transaction(() => {
+      if (!this.latestIteration(documentPath))
+        this.completeIteration(
+          documentPath,
+          fs.readFileSync(documentPath, "utf8"),
+          "unknown",
+          "Original",
+        );
+    });
+  }
+
+  completedIterations(documentPath: string): CompletedIteration[] {
+    documentPath = canonical(documentPath);
+    this.ensureOriginalIteration(documentPath);
     return this.db
       .prepare(
         "SELECT id,number,content,version,source,actor,author,created_at AS createdAt,completed_at AS completedAt FROM document_iterations WHERE document_path=? ORDER BY number",
@@ -885,11 +920,17 @@ export class ReviewDatabase {
     return paths
       .map(({ documentPath }) => documentPath)
       .filter((documentPath) => {
-        if (!fs.existsSync(documentPath)) return false;
+        let content: string;
+        try {
+          content = fs.readFileSync(documentPath, "utf8");
+        } catch {
+          // One missing or unreadable document must not stop the server.
+          return false;
+        }
         const latest = this.latestIteration(documentPath);
         return (
           latest?.actor === "agent" &&
-          latest.content === fs.readFileSync(documentPath, "utf8") &&
+          latest.content === content &&
           this.documentEditingState(documentPath) === "awaiting-review" &&
           records.get(documentPath)?.status !== "pending"
         );
@@ -910,15 +951,18 @@ export class ReviewDatabase {
     };
   }
 
-  recoveryPoints(documentPath: string) {
+  recoveryPoints(documentPath: string, includeContent = true) {
+    const text = includeContent
+      ? "content"
+      : "length(content) AS contentLength";
     return this.db
       .prepare(
-        "SELECT id,document_path AS documentPath,content,version,created_at AS createdAt,reason FROM snapshots WHERE document_path=? ORDER BY rowid DESC",
+        `SELECT id,document_path AS documentPath,${text},version,created_at AS createdAt,reason FROM snapshots WHERE document_path=? ORDER BY rowid DESC`,
       )
       .all(canonical(documentPath));
   }
 
-  history(documentPath: string) {
+  history(documentPath: string, includeContent = true) {
     documentPath = canonical(documentPath);
     return {
       rounds: this.db
@@ -927,7 +971,7 @@ export class ReviewDatabase {
         )
         .all(documentPath)
         .map((row) => decode<ReviewRound>(row)),
-      snapshots: this.recoveryPoints(documentPath),
+      snapshots: this.recoveryPoints(documentPath, includeContent),
       acknowledgements: this.db
         .prepare(
           "SELECT a.sequence,a.consumer_id AS consumerId,a.status,a.updated_at AS updatedAt FROM acknowledgements a JOIN events e ON e.sequence=a.sequence WHERE e.document_path=? ORDER BY a.sequence DESC",

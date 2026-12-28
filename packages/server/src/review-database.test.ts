@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { ReviewDatabase } from "./review-database";
 import { ReviewRegistry } from "./review-registry";
@@ -103,6 +104,54 @@ it("recovers a completion committed to Markdown before the daemon crashed", () =
   expect(restarted.listRecords()[0].status).toBe("completed");
   expect(restarted.history(file).snapshots).toHaveLength(2);
   expect(database().loadEvents().events).toHaveLength(1);
+});
+
+// The stored row is the subject here: no public method exposes what it holds.
+function storedWrites() {
+  const sqlite = new DatabaseSync(path.join(dir, "roughdraft.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    return sqlite.prepare("SELECT * FROM file_writes ORDER BY rowid").all();
+  } finally {
+    sqlite.close();
+  }
+}
+
+it("keeps no document text in a write once it is applied", () => {
+  const db = database();
+  const queue = new ReviewEventQueue(db);
+  const saved = "# Review\n\nSaved text\n";
+  const save = db.prepareWrite(file, saved);
+  fs.writeFileSync(file, saved);
+  db.finishWrite(save);
+  const reviewed = "# Review\n\nReviewed text\n";
+  const completion = db.prepareWrite(file, reviewed, input());
+  fs.writeFileSync(file, reviewed);
+  queue.emit(input(), completion);
+
+  const rows = storedWrites();
+  expect(rows.map((row) => row.status)).toEqual(["applied", "applied"]);
+  expect(JSON.stringify(rows)).not.toMatch(/Original|Saved text|Reviewed text/);
+  // Restoring an earlier version must not depend on the dropped copies.
+  expect(db.recoveryPoints(file).map((point) => point.content)).toEqual(
+    expect.arrayContaining(["# Review\n\nOriginal\n", saved, reviewed]),
+  );
+});
+
+it("recovers a save committed to Markdown before the daemon crashed", () => {
+  const saved = "# Review\n\nSaved before the crash\n";
+  database().prepareWrite(file, saved);
+  fs.writeFileSync(file, saved);
+
+  const restarted = database();
+
+  expect(restarted.revisions(file).at(-1)).toMatchObject({
+    content: saved,
+    source: "review",
+  });
+  expect(restarted.documentEditingState(file)).toBe("editing");
+  expect(restarted.history(file).writes).toEqual([]);
 });
 
 it("preserves an external edit while retaining both snapshots of an interrupted write", () => {

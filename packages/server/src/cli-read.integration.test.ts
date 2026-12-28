@@ -22,7 +22,7 @@ afterEach(async () => {
   if (directory) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-// Four fresh CLI subprocesses share one real daemon; startup can exceed Vitest's
+// Six fresh CLI subprocesses share one real daemon; startup can exceed Vitest's
 // 5-second default when the server and browser suites run in parallel.
 it("reads saved feedback and ongoing editing through the actual CLI before Done", async () => {
   directory = fs.realpathSync(
@@ -138,6 +138,21 @@ it("reads saved feedback and ongoing editing through the actual CLI before Done"
   expect(jsonResult.iterations[0].completedAt).toEqual(expect.any(String));
   expect(jsonResult.currentIteration?.number).toBe(2);
   expect(jsonResult.drafts).toEqual([]);
+
+  // Stored versions repeat the document, so agents get their text on request.
+  expect(jsonResult.iterations[0]).not.toHaveProperty("content");
+  expect(jsonResult.iterations[0].contentLength).toBeGreaterThan(0);
+  const fullResult = JSON.parse(
+    (await cli("read", documentPath, "--full", "--json")).stdout,
+  );
+  expect(fullResult.iterations[0].content).toEqual(expect.any(String));
+
+  const feedback = (await cli("read", documentPath, "--feedback")).stdout;
+  expect(feedback).toContain("Unresolved feedback: 1");
+  expect(feedback).toContain(
+    '[c1] line 2, comment by unknown on "claim": Please cite this.',
+  );
+  expect(feedback).not.toContain("needs support");
 
   const humanResult = (await cli("read", documentPath)).stdout;
   expect(humanResult).toContain("Review state: editing");

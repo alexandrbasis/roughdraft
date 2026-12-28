@@ -976,6 +976,20 @@ describe("cli", () => {
     expect(test.getLastOpenedUrl()).toBeNull();
   });
 
+  it("reports a missing file from watch --json as a one-line error", async () => {
+    const test = createTestDependencies();
+    const missingPath = path.join(projectDir, "missing.md");
+
+    // A rejection here is what the CLI entry prints as a Node stack trace.
+    const exitCode = await runCli(["watch", missingPath, "--json"], test.deps);
+
+    expect(exitCode).toBe(1);
+    expect(test.errors).toHaveLength(1);
+    expect(test.errors[0]).toContain(missingPath);
+    expect(test.errors[0]).not.toContain("\n");
+    expect(test.getSpawnCount()).toBe(0);
+  });
+
   it("stops the running server and removes persisted state", async () => {
     const test = createTestDependencies();
 
@@ -2386,6 +2400,121 @@ describe("runCli open in remote mode", () => {
     expect(exitCode).toBe(1);
     expect(fetchCalls).toBe(0);
     expect(errors.join("\n")).toContain("can only open .md files");
+  });
+
+  describe("event stream lifetime", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      // Node runs AbortSignal.timeout on an internal clock. Put it on the fake
+      // one so these tests hold for a signal or for a timer that gets cleared.
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(
+          () => controller.abort(new DOMException("Timed out", "TimeoutError")),
+          ms,
+        );
+        return controller.signal;
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    type Connect = (
+      signal: AbortSignal | null | undefined,
+    ) => Promise<Response>;
+
+    /** Runs a remote open against a host whose event stream the test controls. */
+    function openRemote(connect: Connect) {
+      const filePath = path.join(projectDir, "draft.md");
+      fs.writeFileSync(filePath, "before\n");
+      const errors: string[] = [];
+      let markConnecting = () => {};
+      const connecting = new Promise<void>((resolve) => {
+        markConnecting = resolve;
+      });
+      const exitCode = runCli(["open", filePath, "--no-open"], {
+        env: {
+          ROUGHDRAFT_HOST: "http://remote.invalid",
+          ROUGHDRAFT_STATE_DIR: path.join(tempDir, "state"),
+        },
+        cwd: projectDir,
+        log: () => {},
+        error: (message) => errors.push(message),
+        fetchImpl: async (_input, init) => {
+          if (init?.method === "POST") {
+            return Response.json({
+              viewerUrl: "http://remote.invalid/?session=test",
+            });
+          }
+          markConnecting();
+          return connect(init?.signal);
+        },
+      });
+      return { connecting, errors, exitCode, filePath };
+    }
+
+    /** Like a real fetch body, the stream fails once its request is aborted. */
+    function eventStream() {
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      let open = true;
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          stream = controller;
+        },
+      });
+      const fail = (reason: unknown) => {
+        if (open) stream.error(reason);
+        open = false;
+      };
+      const connect: Connect = async (signal) => {
+        signal?.addEventListener("abort", () => fail(signal.reason));
+        return new Response(body);
+      };
+      const saveAndClose = (content: string) => {
+        if (!open) return;
+        open = false;
+        stream.enqueue(
+          new TextEncoder().encode(
+            `event: save\ndata: ${JSON.stringify({ content })}\n\n`,
+          ),
+        );
+        stream.close();
+      };
+      return { connect, saveAndClose };
+    }
+
+    it("still writes a save that arrives after the connect timeout has passed", async () => {
+      const stream = eventStream();
+      const remote = openRemote(stream.connect);
+      await remote.connecting;
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      stream.saveAndClose("late save\n");
+      await remote.exitCode;
+
+      expect(fs.readFileSync(remote.filePath, "utf-8")).toBe("late save\n");
+      expect(remote.errors).toEqual([]);
+    });
+
+    it("gives up when the event stream does not connect in time", async () => {
+      const remote = openRemote(
+        (signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason));
+          }),
+      );
+      await remote.connecting;
+
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(await remote.exitCode).toBe(1);
+      expect(remote.errors.join("\n")).toContain(
+        "Lost connection to remote host",
+      );
+    });
   });
 
   it("registers a session, opens the viewer URL, and writes save events to disk", {
