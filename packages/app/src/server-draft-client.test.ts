@@ -59,6 +59,42 @@ describe("server draft client", () => {
     expect(calls[2].body.draft).toEqual(newer);
   });
 
+  it("sends only the newest text when edits arrive faster than the server answers", async () => {
+    let finishFirst!: (response: Response) => void;
+    const sent: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/status") return json({ serverDrafts: true });
+        if (url.startsWith("/api/reviews/drafts?")) return json({ drafts: [] });
+        const { draft: body } = JSON.parse(String(init?.body));
+        sent.push(body.content);
+        if (sent.length === 1)
+          return new Promise<Response>((resolve) => {
+            finishFirst = resolve;
+          });
+        return json({ ...body, documentPath });
+      }),
+    );
+    const client = createServerDraftClient(info, documentPath);
+    if (!client) throw new Error("Expected local draft support");
+    const edit = (text: string) =>
+      client.put({ ...draft, content: text, revision: text });
+
+    const first = edit("a");
+    await vi.waitFor(() => expect(sent).toEqual(["a"]));
+    const burst = ["ab", "abc", "abcd"].map(edit);
+    finishFirst(json({ ...draft, content: "a", revision: "a", documentPath }));
+
+    expect(await first).toMatchObject({ content: "a" });
+    expect(await Promise.all(burst)).toEqual([
+      null,
+      null,
+      expect.objectContaining({ content: "abcd" }),
+    ]);
+    expect(sent).toEqual(["a", "abcd"]);
+  });
+
   it("continues with a newer revision after a failed mirror and preserves CAS false", async () => {
     const fetchMock = vi
       .fn()
