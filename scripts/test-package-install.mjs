@@ -14,6 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { packedFilename } from "./packed-filename.mjs";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -405,16 +406,10 @@ try {
       throw new Error(`npm pack failed with exit code ${pack.exitCode}`);
     }
 
-    const packReport = JSON.parse(pack.stdout);
-    const packed = Array.isArray(packReport)
-      ? packReport[0]
-      : packReport?.[manifest.name];
-    if (typeof packed?.filename !== "string" || !packed.filename) {
-      throw new Error(
-        `npm pack did not report a filename for ${manifest.name}`,
-      );
-    }
-    tarballPath = path.join(packDirectory, packed.filename);
+    tarballPath = path.join(
+      packDirectory,
+      packedFilename(pack.stdout, manifest.name),
+    );
   } else {
     await access(tarballPath);
   }
